@@ -1,0 +1,13 @@
+{
+  "name": "astra-minecraft-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Astra - Minecraft 1.21.11 bot with web control panel",
+  "scripts": {
+    "bot": "node bot.js"
+  },
+  "engines": { "node": "22.x" },
+  "dependencies": {
+    "mineflayer": "^4.39.1"
+  }
+}
