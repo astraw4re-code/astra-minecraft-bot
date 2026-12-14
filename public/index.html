@@ -17,13 +17,17 @@ input[type=text],input[type=number],input[type=password]{width:100%;padding:10px
 .row{display:flex;gap:10px}.row>div{flex:1}
 .row .p{flex:0 0 110px}
 button{width:100%;margin-top:14px;padding:12px;border:0;border-radius:10px;background:var(--ac);color:#fff;font-size:16px;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5;cursor:not-allowed}
 button.stop{background:var(--err)}
 .chk{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:13px;color:var(--mut)}
 .st{display:flex;align-items:center;gap:8px;font-weight:600}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--mut)}
 .dot.ok{background:var(--ok)}.dot.wait{background:var(--wait)}.dot.err{background:var(--err)}
 #log{height:260px;overflow:auto;background:#0b0d11;border:1px solid var(--bd);border-radius:10px;padding:10px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;margin-top:10px;word-break:break-word}
-#log .err{color:var(--err)}#log .ok{color:var(--ok)}#log .chat{color:#b8c4ff}#log .mut{color:var(--mut)}
+#log .err{color:var(--err)}#log .ok{color:var(--ok)}#log .chat{color:#b8c4ff}#log .mut{color:var(--mut)}#log .me{color:var(--wait)}
+.chatrow{display:flex;gap:8px;margin-top:10px}
+.chatrow input{flex:1}
+.chatrow button{width:auto;margin:0;padding:10px 18px}
 .note{font-size:12px;color:var(--mut);margin:0}
 </style>
 </head>
@@ -50,9 +54,13 @@ button.stop{background:var(--err)}
   <div class="card">
     <div class="st"><span id="dot" class="dot"></span><span id="status">Offline</span></div>
     <div id="log"></div>
+    <div class="chatrow">
+      <input id="msg" type="text" placeholder="Ketik chat atau /command…" maxlength="256" autocomplete="off" disabled>
+      <button id="send" disabled>Kirim</button>
+    </div>
   </div>
 
-  <p class="note">Bot online selama tab ini terbuka. Vercel membatasi sesi ±5 menit, lalu panel otomatis menyambung ulang. Untuk 24/7 tanpa tab, jalankan <code>node bot.js</code> di VPS (lihat README).</p>
+  <p class="note">Bot online selama tab ini terbuka, anti-AFK lompat tiap 15 detik. Vercel membatasi sesi ±5 menit, lalu panel otomatis menyambung ulang. Untuk 24/7 tanpa tab, jalankan <code>node bot.js</code> di VPS (lihat README).</p>
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -72,13 +80,15 @@ function log(msg, cls) {
   el.scrollTop = el.scrollHeight;
 }
 function setStatus(text, st) { $('status').textContent = text; $('dot').className = 'dot ' + (st || ''); }
+function setChat(on) { $('msg').disabled = !on; $('send').disabled = !on; }
+function newSid() { return Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => (b % 36).toString(36)).join(''); }
 
-let running = false, ctrl = null, retryTimer = null, lastReason = '';
+let running = false, ctrl = null, retryTimer = null, lastReason = '', sid = '', online = false;
 
 function handle(ev) {
   switch (ev.type) {
-    case 'spawn': setStatus('Online', 'ok'); log(ev.msg, 'ok'); break;
-    case 'chat': log(ev.msg, 'chat'); break;
+    case 'spawn': online = true; setChat(true); setStatus('Online', 'ok'); log(ev.msg, 'ok'); break;
+    case 'chat': log(ev.msg, ev.msg.startsWith('> ') ? 'me' : 'chat'); break;
     case 'status': log(ev.msg, 'mut'); break;
     case 'kicked': log('Kicked: ' + ev.msg, 'err'); break;
     case 'error': log('Error: ' + ev.msg, 'err'); break;
@@ -89,8 +99,9 @@ function handle(ev) {
 
 async function session() {
   ctrl = new AbortController();
-  lastReason = '';
-  const p = new URLSearchParams({ name: $('name').value.trim(), host: $('host').value.trim(), port: $('port').value, version: $('version').value.trim() });
+  lastReason = ''; online = false; setChat(false);
+  sid = newSid();
+  const p = new URLSearchParams({ name: $('name').value.trim(), host: $('host').value.trim(), port: $('port').value, version: $('version').value.trim(), sid });
   const key = $('key').value;
   setStatus('Menghubungkan…', 'wait');
   try {
@@ -116,6 +127,7 @@ async function session() {
     if (e.name === 'AbortError') return;
     log('Koneksi stream putus: ' + e.message, 'err');
   }
+  setChat(false);
   if (!running) return;
   if (!$('auto').checked) return stop(false);
   const delay = lastReason === 'limit' ? 500 : 10000;
@@ -124,13 +136,36 @@ async function session() {
 }
 
 function stop(error) {
-  running = false;
+  running = false; online = false; setChat(false);
   clearTimeout(retryTimer);
   if (ctrl) ctrl.abort();
   $('go').textContent = 'Connect'; $('go').classList.remove('stop');
   setStatus(error ? 'Error' : 'Offline', error ? 'err' : '');
   for (const k of ['name', 'host', 'port', 'version', 'key', 'auto']) $(k).disabled = false;
 }
+
+async function sendChat() {
+  const text = $('msg').value.trim();
+  if (!text || !online) return;
+  $('msg').value = '';
+  const key = $('key').value;
+  for (let i = 0; i < 4; i++) {
+    try {
+      const r = await fetch('/api/bot', {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, key ? { 'x-access-key': key } : {}),
+        body: JSON.stringify({ sid, message: text }),
+      });
+      if (r.ok) return;
+      if (r.status !== 404) { const j = await r.json().catch(() => ({})); return log(j.error || 'Gagal kirim (HTTP ' + r.status + ')', 'err'); }
+    } catch (e) { return log('Gagal kirim: ' + e.message, 'err'); }
+    await new Promise((res) => setTimeout(res, 400));
+  }
+  log('Chat gagal terkirim (request tidak sampai ke instance bot). Coba lagi, atau pakai bot.js di VPS.', 'err');
+}
+
+$('send').onclick = sendChat;
+$('msg').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendChat(); });
 
 $('go').onclick = () => {
   if (running) { log('Disconnect', 'mut'); return stop(false); }

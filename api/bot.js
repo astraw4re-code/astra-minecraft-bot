@@ -1,10 +1,13 @@
 // Vercel serverless function: menjalankan bot mineflayer selama request streaming terbuka.
-// Browser membuka stream, bot online selama stream hidup (maks ~285 detik), lalu UI auto-reconnect.
+// GET  /api/bot?...&sid=ID  -> stream bot (SSE), maks ~285 detik lalu UI auto-reconnect
+// POST /api/bot {sid,message} -> kirim chat lewat bot yang sedang berjalan (best-effort, harus 1 instance)
 const dns = require('dns').promises;
 const net = require('net');
 const mineflayer = require('mineflayer');
 
 const MAX_MS = 285000;
+const AFK_MS = 15000;
+const sessions = new Map();
 
 function isPrivate(ip) {
   if (net.isIPv4(ip)) {
@@ -22,16 +25,35 @@ function isPrivate(ip) {
 }
 
 module.exports = async (req, res) => {
+  const needKey = process.env.ACCESS_KEY;
+  if (needKey && req.headers['x-access-key'] !== needKey) {
+    return res.status(401).json({ error: 'Access key salah / belum diisi' });
+  }
+
+  // ---- kirim chat ----
+  if (req.method === 'POST') {
+    const { sid, message } = req.body || {};
+    const text = String(message || '').trim().slice(0, 256);
+    if (!text) return res.status(400).json({ error: 'Pesan kosong' });
+    const s = sessions.get(sid);
+    if (!s) return res.status(404).json({ error: 'Sesi bot tidak ditemukan di instance ini' });
+    try {
+      s.bot.chat(text);
+      s.send('chat', '> ' + text);
+      return res.status(200).json({ ok: true });
+    } catch (e) {
+      return res.status(500).json({ error: e.message });
+    }
+  }
+
+  // ---- jalankan bot ----
   const q = new URL(req.url, 'http://localhost').searchParams;
   const host = (q.get('host') || '').trim();
   const port = parseInt(q.get('port') || '25565', 10);
   const username = (q.get('name') || 'Astra').trim();
   const version = (q.get('version') || '1.21.11').trim();
+  const sid = /^[a-zA-Z0-9]{8,40}$/.test(q.get('sid') || '') ? q.get('sid') : '';
 
-  const needKey = process.env.ACCESS_KEY;
-  if (needKey && req.headers['x-access-key'] !== needKey) {
-    return res.status(401).json({ error: 'Access key salah / belum diisi' });
-  }
   if (!/^[a-zA-Z0-9.-]{1,253}$/.test(host)) return res.status(400).json({ error: 'IP/host tidak valid' });
   if (!(port >= 1 && port <= 65535)) return res.status(400).json({ error: 'Port tidak valid' });
   if (!/^[A-Za-z0-9_]{3,16}$/.test(username)) return res.status(400).json({ error: 'Nama bot harus 3-16 karakter (huruf/angka/_)' });
@@ -63,6 +85,7 @@ module.exports = async (req, res) => {
     if (done) return;
     done = true;
     timers.forEach((t) => { clearTimeout(t); clearInterval(t); });
+    if (sid) sessions.delete(sid);
     try { bot && bot.quit(); } catch {}
     try { bot && bot.end(); } catch {}
     send('end', reason);
@@ -84,6 +107,7 @@ module.exports = async (req, res) => {
     send('error', e.message);
     return finish('error');
   }
+  if (sid) sessions.set(sid, { bot, send });
 
   bot.once('login', () => send('info', 'Login berhasil'));
   bot.once('spawn', () => {
@@ -106,13 +130,12 @@ module.exports = async (req, res) => {
     }
   }, 20000));
 
-  // anti-AFK ringan
+  // anti-AFK: lompat sekali tiap 15 detik
   timers.push(setInterval(() => {
     try {
       if (!bot.entity) return;
-      bot.look(Math.random() * Math.PI * 2, 0, false);
       bot.setControlState('jump', true);
-      setTimeout(() => { try { bot.setControlState('jump', false); } catch {} }, 300);
+      setTimeout(() => { try { bot.setControlState('jump', false); } catch {} }, 250);
     } catch {}
-  }, 30000));
+  }, AFK_MS));
 };
